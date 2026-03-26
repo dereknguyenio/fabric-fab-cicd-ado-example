@@ -1,0 +1,230 @@
+# ============================================================================
+# Fabric Automation Bundles — Azure DevOps CI/CD Pipeline
+# ============================================================================
+# Deploys a medallion lakehouse to dev → test → prod with approval gates.
+#
+# Prerequisites:
+#   1. Create a Variable Group named "fabric-credentials" with:
+#      - AZURE_TENANT_ID
+#      - AZURE_CLIENT_ID
+#      - AZURE_CLIENT_SECRET (mark as secret)
+#      - FAB_CAPACITY_ID
+#      - ADMIN_USER_ID
+#   2. Create Environments: dev, test, production (with approvers on production)
+#   3. Grant the service principal Fabric workspace access
+# ============================================================================
+
+trigger:
+  branches:
+    include:
+      - main
+  paths:
+    include:
+      - fabric.yml
+      - notebooks/*
+      - sql/*
+      - agent/*
+
+pool:
+  vmImage: 'ubuntu-latest'
+
+variables:
+  - group: fabric-credentials
+  - name: pythonVersion
+    value: '3.12'
+
+stages:
+  # ════════════════════════════════════════════════════════════════════════════
+  # Stage 1: Validate
+  # ════════════════════════════════════════════════════════════════════════════
+  - stage: Validate
+    displayName: 'Validate Bundle'
+    jobs:
+      - job: Validate
+        displayName: 'Validate & Plan'
+        steps:
+          - task: UsePythonVersion@0
+            inputs:
+              versionSpec: '$(pythonVersion)'
+            displayName: 'Set up Python'
+
+          - script: pip install "fabric-automation-bundles>=1.0.1"
+            displayName: 'Install fab-bundle'
+
+          - script: fab-bundle doctor
+            displayName: 'Doctor (diagnose setup)'
+            continueOnError: true
+            env:
+              AZURE_TENANT_ID: $(AZURE_TENANT_ID)
+              AZURE_CLIENT_ID: $(AZURE_CLIENT_ID)
+              AZURE_CLIENT_SECRET: $(AZURE_CLIENT_SECRET)
+              FAB_CAPACITY_ID: $(FAB_CAPACITY_ID)
+              ADMIN_USER_ID: $(ADMIN_USER_ID)
+
+          - script: |
+              echo "=== Configuration Check ==="
+              if [ -z "$FAB_CAPACITY_ID" ]; then
+                echo "ERROR: FAB_CAPACITY_ID is not set in the variable group."
+                echo "Go to Pipelines → Library → fabric-credentials → add FAB_CAPACITY_ID"
+                exit 1
+              fi
+              echo "FAB_CAPACITY_ID: set"
+              echo "AZURE_TENANT_ID: $([ -n "$AZURE_TENANT_ID" ] && echo 'set' || echo 'NOT SET')"
+              echo "AZURE_CLIENT_ID: $([ -n "$AZURE_CLIENT_ID" ] && echo 'set' || echo 'NOT SET')"
+              echo "AZURE_CLIENT_SECRET: $([ -n "$AZURE_CLIENT_SECRET" ] && echo 'set' || echo 'NOT SET')"
+              echo "ADMIN_USER_ID: $([ -n "$ADMIN_USER_ID" ] && echo 'set' || echo 'NOT SET')"
+              echo ""
+              fab-bundle validate -f fabric.yml
+            displayName: 'Check config & validate'
+            env:
+              AZURE_TENANT_ID: $(AZURE_TENANT_ID)
+              AZURE_CLIENT_ID: $(AZURE_CLIENT_ID)
+              AZURE_CLIENT_SECRET: $(AZURE_CLIENT_SECRET)
+              FAB_CAPACITY_ID: $(FAB_CAPACITY_ID)
+              ADMIN_USER_ID: $(ADMIN_USER_ID)
+
+          - script: fab-bundle plan -f fabric.yml --target dev
+            displayName: 'Plan dev'
+            env:
+              AZURE_TENANT_ID: $(AZURE_TENANT_ID)
+              AZURE_CLIENT_ID: $(AZURE_CLIENT_ID)
+              AZURE_CLIENT_SECRET: $(AZURE_CLIENT_SECRET)
+              FAB_CAPACITY_ID: $(FAB_CAPACITY_ID)
+              ADMIN_USER_ID: $(ADMIN_USER_ID)
+
+  # ════════════════════════════════════════════════════════════════════════════
+  # Stage 2: Deploy to Dev
+  # ════════════════════════════════════════════════════════════════════════════
+  - stage: DeployDev
+    displayName: 'Deploy to Dev'
+    dependsOn: Validate
+    condition: and(succeeded(), eq(variables['Build.SourceBranch'], 'refs/heads/main'))
+    jobs:
+      - deployment: DeployDev
+        displayName: 'Deploy to Dev'
+        environment: 'dev'
+        strategy:
+          runOnce:
+            deploy:
+              steps:
+                - checkout: self
+
+                - task: UsePythonVersion@0
+                  inputs:
+                    versionSpec: '$(pythonVersion)'
+
+                - script: pip install "fabric-automation-bundles>=1.0.1"
+                  displayName: 'Install fab-bundle'
+
+                - script: |
+                    fab-bundle deploy -f fabric.yml --target dev -y 2>&1 || {
+                      echo ""
+                      echo "=========================================="
+                      echo "DEPLOY FAILED — check the error above"
+                      echo "Docs: https://dereknguyenio.github.io/fabric-automation-bundles/troubleshooting/"
+                      echo "=========================================="
+                      exit 1
+                    }
+                  displayName: 'Deploy to dev'
+                  env:
+                    AZURE_TENANT_ID: $(AZURE_TENANT_ID)
+                    AZURE_CLIENT_ID: $(AZURE_CLIENT_ID)
+                    AZURE_CLIENT_SECRET: $(AZURE_CLIENT_SECRET)
+                    FAB_CAPACITY_ID: $(FAB_CAPACITY_ID)
+                    ADMIN_USER_ID: $(ADMIN_USER_ID)
+
+                - script: fab-bundle status -f fabric.yml --target dev
+                  displayName: 'Check status'
+                  env:
+                    AZURE_TENANT_ID: $(AZURE_TENANT_ID)
+                    AZURE_CLIENT_ID: $(AZURE_CLIENT_ID)
+                    AZURE_CLIENT_SECRET: $(AZURE_CLIENT_SECRET)
+                    FAB_CAPACITY_ID: $(FAB_CAPACITY_ID)
+
+  # ════════════════════════════════════════════════════════════════════════════
+  # Stage 3: Deploy to Test
+  # ════════════════════════════════════════════════════════════════════════════
+  - stage: DeployTest
+    displayName: 'Deploy to Test'
+    dependsOn: DeployDev
+    jobs:
+      - deployment: DeployTest
+        displayName: 'Deploy to Test'
+        environment: 'test'
+        strategy:
+          runOnce:
+            deploy:
+              steps:
+                - checkout: self
+
+                - task: UsePythonVersion@0
+                  inputs:
+                    versionSpec: '$(pythonVersion)'
+
+                - script: pip install "fabric-automation-bundles>=1.0.1"
+                  displayName: 'Install fab-bundle'
+
+                - script: |
+                    fab-bundle deploy -f fabric.yml --target test -y 2>&1 || {
+                      echo "DEPLOY FAILED — check error above. Docs: https://dereknguyenio.github.io/fabric-automation-bundles/troubleshooting/"
+                      exit 1
+                    }
+                  displayName: 'Deploy to test'
+                  env:
+                    AZURE_TENANT_ID: $(AZURE_TENANT_ID)
+                    AZURE_CLIENT_ID: $(AZURE_CLIENT_ID)
+                    AZURE_CLIENT_SECRET: $(AZURE_CLIENT_SECRET)
+                    FAB_CAPACITY_ID: $(FAB_CAPACITY_ID)
+                    ADMIN_USER_ID: $(ADMIN_USER_ID)
+
+                - script: fab-bundle status -f fabric.yml --target test
+                  displayName: 'Check status'
+                  env:
+                    AZURE_TENANT_ID: $(AZURE_TENANT_ID)
+                    AZURE_CLIENT_ID: $(AZURE_CLIENT_ID)
+                    AZURE_CLIENT_SECRET: $(AZURE_CLIENT_SECRET)
+                    FAB_CAPACITY_ID: $(FAB_CAPACITY_ID)
+
+  # ════════════════════════════════════════════════════════════════════════════
+  # Stage 4: Deploy to Production (manual approval)
+  # ════════════════════════════════════════════════════════════════════════════
+  - stage: DeployProd
+    displayName: 'Deploy to Production'
+    dependsOn: DeployTest
+    jobs:
+      - deployment: DeployProd
+        displayName: 'Deploy to Production'
+        environment: 'production'
+        strategy:
+          runOnce:
+            deploy:
+              steps:
+                - checkout: self
+
+                - task: UsePythonVersion@0
+                  inputs:
+                    versionSpec: '$(pythonVersion)'
+
+                - script: pip install "fabric-automation-bundles>=1.0.1"
+                  displayName: 'Install fab-bundle'
+
+                - script: |
+                    fab-bundle deploy -f fabric.yml --target prod -y 2>&1 || {
+                      echo "DEPLOY FAILED — check error above. Docs: https://dereknguyenio.github.io/fabric-automation-bundles/troubleshooting/"
+                      exit 1
+                    }
+                  displayName: 'Deploy to production'
+                  env:
+                    AZURE_TENANT_ID: $(AZURE_TENANT_ID)
+                    AZURE_CLIENT_ID: $(AZURE_CLIENT_ID)
+                    AZURE_CLIENT_SECRET: $(AZURE_CLIENT_SECRET)
+                    FAB_CAPACITY_ID: $(FAB_CAPACITY_ID)
+                    ADMIN_USER_ID: $(ADMIN_USER_ID)
+
+                - script: fab-bundle status -f fabric.yml --target prod
+                  displayName: 'Verify deployment'
+                  env:
+                    AZURE_TENANT_ID: $(AZURE_TENANT_ID)
+                    AZURE_CLIENT_ID: $(AZURE_CLIENT_ID)
+                    AZURE_CLIENT_SECRET: $(AZURE_CLIENT_SECRET)
+                    FAB_CAPACITY_ID: $(FAB_CAPACITY_ID)
